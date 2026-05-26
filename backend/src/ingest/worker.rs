@@ -93,7 +93,8 @@ pub async fn run(state: Arc<AppState>, mut job: Job) {
 async fn process(state: &Arc<AppState>, job: &mut Job) -> Result<()> {
     let sender: broadcast::Sender<SseEvent> = {
         let senders = state.senders.read().await;
-        senders.get(&job.id).cloned().unwrap()
+        senders.get(&job.id).cloned()
+            .ok_or_else(|| anyhow::anyhow!("no SSE sender found for job {}", job.id))?
     };
 
     let mut schema = SchemaTracker::new();
@@ -222,10 +223,18 @@ async fn process(state: &Arc<AppState>, job: &mut Job) -> Result<()> {
             for (key, val) in &obj {
                 let (col, te_col) = schema.ensure_col(&state.pool, &job.table_name, key, val).await?;
 
-                if notified_cols.insert(col.clone()) {
-                    let sql_type = schema.known.get(&col).map(|t| t.sql().to_string()).unwrap_or_default();
-                    if !sql_type.is_empty() {
-                        let _ = sender.send(SseEvent::SchemaChange { column: col.clone(), sql_type });
+                // Only process columns that actually exist in the schema.
+                // If ensure_col returned a name that isn't in schema.known, the column
+                // was deferred (null value on a previously-unseen field) — skip it so
+                // we don't reference a non-existent DB column in the INSERT statement.
+                let col_exists = schema.known.contains_key(&col);
+
+                if col_exists {
+                    if notified_cols.insert(col.clone()) {
+                        let sql_type = schema.known.get(&col).map(|t| t.sql().to_string()).unwrap_or_default();
+                        if !sql_type.is_empty() {
+                            let _ = sender.send(SseEvent::SchemaChange { column: col.clone(), sql_type });
+                        }
                     }
                 }
                 if let Some(ref te) = te_col {
@@ -237,21 +246,23 @@ async fn process(state: &Arc<AppState>, job: &mut Job) -> Result<()> {
                     }
                 }
 
-                if !col_set.contains(&col) { new_cols_this_row.push(col.clone()); }
+                if col_exists && !col_set.contains(&col) { new_cols_this_row.push(col.clone()); }
                 if let Some(ref te) = te_col {
                     if !col_set.contains(te) { new_cols_this_row.push(te.clone()); }
                 }
 
                 let col_type = schema.known.get(&col);
                 if let Some(ref te) = te_col {
-                    col_vals.insert(col.clone(), None);
+                    // Type-error: store raw string in companion column, NULL in main column
+                    if col_exists { col_vals.insert(col.clone(), None); }
                     col_vals.insert(te.clone(), match val {
                         Value::String(s) => Some(s.clone()),
                         _ => None,
                     });
-                } else {
+                } else if col_exists {
                     col_vals.insert(col.clone(), normalize_value(col_type, val));
                 }
+                // else: deferred null column — omit from INSERT entirely
             }
 
             // 新カラムが出たら既存バッチをフラッシュ
@@ -360,6 +371,10 @@ fn normalize_value(col_type: Option<&ColType>, val: &Value) -> Option<String> {
     }
 }
 
+/// Maximum number of times flush_batch will retry after a "data too long" column-widening.
+/// Prevents infinite loops if widen_text_column repeatedly fails to resolve the error.
+const MAX_WIDEN_RETRIES: usize = 10;
+
 /// バルクINSERT（自動拡幅リトライ付き）
 /// conn: sql_log_bin=0 を発行済みの専用コネクション（INSERT に使用）
 /// pool: DDL (ALTER TABLE) 用のプール（INSERT とは別コネクションで可）
@@ -382,11 +397,21 @@ async fn flush_batch(
     };
 
     for chunk in batch.chunks(max_per_stmt) {
+        let mut retries = 0usize;
         loop {
             match do_bulk_insert(conn, table, job_id, chunk, ordered_cols).await {
                 Ok(()) => break,
                 Err(e) => match extract_too_long_column(&e) {
-                    Some(col) => { schema.widen_text_column(pool, table, &col).await?; }
+                    Some(col) => {
+                        retries += 1;
+                        if retries > MAX_WIDEN_RETRIES {
+                            return Err(anyhow::anyhow!(
+                                "column `{}` still too narrow after {} widenings: {}",
+                                col, MAX_WIDEN_RETRIES, e
+                            ));
+                        }
+                        schema.widen_text_column(pool, table, &col).await?;
+                    }
                     None => return Err(e),
                 },
             }

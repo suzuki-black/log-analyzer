@@ -2,8 +2,13 @@ use std::io::{BufRead, BufReader, Read};
 use flate2::read::GzDecoder;
 use anyhow::Result;
 
-/// Count non-empty lines in a file (supports .gz)
+/// Count processable lines in a file.
+/// For .csv / .csv.gz: returns the number of data rows (header excluded).
+/// For .log / .log.gz: returns the number of non-empty lines.
 pub fn count_lines(path: &str) -> Result<usize> {
+    if is_csv(path) {
+        return count_csv_lines(path);
+    }
     let file = std::fs::File::open(path)?;
     let reader: Box<dyn Read> = if path.ends_with(".gz") {
         Box::new(GzDecoder::new(file))
@@ -17,8 +22,15 @@ pub fn count_lines(path: &str) -> Result<usize> {
     Ok(count)
 }
 
-/// Iterate non-empty lines from a file (supports .gz)
-pub fn lines(path: &str) -> Result<impl Iterator<Item = Result<String>>> {
+/// Iterate processable lines from a file.
+/// For .csv / .csv.gz: each data row is yielded as a compact JSON object string
+/// (keys = CSV headers, values = strings).  Empty fields are omitted so the
+/// type-inference and null-defer logic in schema.rs works correctly.
+/// For .log / .log.gz: yields non-empty raw lines as before.
+pub fn lines(path: &str) -> Result<Box<dyn Iterator<Item = Result<String>>>> {
+    if is_csv(path) {
+        return csv_lines(path);
+    }
     let file = std::fs::File::open(path)?;
     let reader: Box<dyn Read> = if path.ends_with(".gz") {
         Box::new(GzDecoder::new(file))
@@ -32,5 +44,70 @@ pub fn lines(path: &str) -> Result<impl Iterator<Item = Result<String>>> {
             Ok(s) => Some(Ok(s)),
             Err(e) => Some(Err(anyhow::anyhow!(e))),
         });
-    Ok(iter)
+    Ok(Box::new(iter))
+}
+
+// ─── CSV helpers ─────────────────────────────────────────────────────────────
+
+fn is_csv(path: &str) -> bool {
+    path.ends_with(".csv") || path.ends_with(".csv.gz")
+}
+
+fn open_reader(path: &str) -> Result<Box<dyn Read>> {
+    let file = std::fs::File::open(path)?;
+    Ok(if path.ends_with(".gz") {
+        Box::new(GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    })
+}
+
+fn count_csv_lines(path: &str) -> Result<usize> {
+    let reader = open_reader(path)?;
+    let mut rdr = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(reader);
+    let count = rdr.records().filter(|r| r.is_ok()).count();
+    Ok(count)
+}
+
+fn csv_lines(path: &str) -> Result<Box<dyn Iterator<Item = Result<String>>>> {
+    let reader = open_reader(path)?;
+    let mut rdr = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(reader);
+
+    // Collect headers eagerly (they are borrowed from the reader's internal buffer).
+    let headers: Vec<String> = rdr
+        .headers()
+        .map_err(|e| anyhow::anyhow!("CSV header error: {}", e))?
+        .iter()
+        .map(|s| s.trim().to_string())
+        .collect();
+
+    // Convert every record to a compact JSON object string.
+    // Empty fields are omitted — worker.rs null-defer will handle the missing keys.
+    let lines: Vec<Result<String>> = rdr
+        .into_records()
+        .map(move |result| {
+            let record = result.map_err(|e| anyhow::anyhow!("CSV read error: {}", e))?;
+            let mut map = serde_json::Map::new();
+            for (i, field) in record.iter().enumerate() {
+                let field = field.trim();
+                if field.is_empty() {
+                    continue; // treat empty CSV cell as absent (null-deferred)
+                }
+                let key = headers
+                    .get(i)
+                    .filter(|k| !k.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("col_{}", i));
+                map.insert(key, serde_json::Value::String(field.to_string()));
+            }
+            serde_json::to_string(&serde_json::Value::Object(map))
+                .map_err(|e| anyhow::anyhow!("CSV → JSON serialisation error: {}", e))
+        })
+        .collect();
+
+    Ok(Box::new(lines.into_iter()))
 }

@@ -11,20 +11,22 @@ function fmt(n: number) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`
 }
 
-// Detect .log and .gz pairs with the same base (uses full path when available)
+// Detect .log / .csv and .gz pairs with the same base (uses full path when available)
 function detectDuplicatePairs(files: File[]): string[] {
   const bases = new Map<string, string[]>()
   for (const f of files) {
     let base = filePath(f)
-    if (base.endsWith('.log')) base = base.slice(0, -4)
-    else if (base.endsWith('.log.gz')) base = base.slice(0, -7)
-    else if (base.endsWith('.gz')) base = base.slice(0, -3)
+    if (base.endsWith('.log.gz')) base = base.slice(0, -7)
+    else if (base.endsWith('.csv.gz')) base = base.slice(0, -7)
+    else if (base.endsWith('.log'))   base = base.slice(0, -4)
+    else if (base.endsWith('.csv'))   base = base.slice(0, -4)
+    else if (base.endsWith('.gz'))    base = base.slice(0, -3)
     if (!bases.has(base)) bases.set(base, [])
     bases.get(base)!.push(filePath(f))
   }
   const warnings: string[] = []
-  for (const [base, names] of bases) {
-    if (names.length > 1) warnings.push(`"${base}": ${names.join(', ')}`)
+  for (const [, names] of bases) {
+    if (names.length > 1) warnings.push(`${names.join(', ')}`)
   }
   return warnings
 }
@@ -98,13 +100,18 @@ export default function HomePage() {
   const [uploadDone, setUploadDone] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
+  const [sidebarError, setSidebarError] = useState('')
   const [pairWarnings, setPairWarnings] = useState<string[]>([])
   const [pairConfirmed, setPairConfirmed] = useState(false)
   const [dragging, setDragging] = useState(false)
 
   useEffect(() => {
-    listTables().then(setExistingTables).catch(() => {})
-    listJobs().then(setRecentJobs).catch(() => {})
+    listTables()
+      .then(setExistingTables)
+      .catch((e: any) => setSidebarError(e?.message ?? 'Failed to load tables'))
+    listJobs()
+      .then(setRecentJobs)
+      .catch((e: any) => setSidebarError(e?.message ?? 'Failed to load jobs'))
   }, [])
 
   // webkitdirectory is not recognized by React JSX — set it imperatively
@@ -114,7 +121,7 @@ export default function HomePage() {
 
   function addFiles(incoming: File[]) {
     const filtered = incoming.filter(f =>
-      f.name.endsWith('.log') || f.name.endsWith('.gz')
+      f.name.endsWith('.log') || f.name.endsWith('.gz') || f.name.endsWith('.csv')
     )
     const merged = [...files, ...filtered].filter(
       (f, i, arr) => arr.findIndex(g => filePath(g) === filePath(f) && g.size === f.size) === i
@@ -214,7 +221,7 @@ export default function HomePage() {
                 ref={inputRef}
                 type="file"
                 multiple
-                accept=".log,.gz"
+                accept=".log,.gz,.csv"
                 style={{ display: 'none' }}
                 onChange={e => { addFiles(Array.from(e.target.files ?? [])); e.target.value = '' }}
               />
@@ -346,6 +353,9 @@ export default function HomePage() {
 
         {/* Right: recent jobs + table management */}
         <div className={styles.sidebar}>
+          {sidebarError && (
+            <div className={styles.apiError}>⚠ {sidebarError}</div>
+          )}
           <div className="card">
             <h2 className={styles.sectionTitle}>{t('home.recentJobs.title')}</h2>
             {recentJobs.length === 0

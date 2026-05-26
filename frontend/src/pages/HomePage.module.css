@@ -27,6 +27,16 @@
 .main { display: flex; flex-direction: column; gap: 16px; }
 .sidebar { display: flex; flex-direction: column; gap: 16px; }
 
+/* ── API / sidebar error ── */
+.apiError {
+  font-size: 12px;
+  color: var(--error);
+  background: rgba(252,129,129,0.08);
+  border: 1px solid rgba(252,129,129,0.25);
+  border-radius: 6px;
+  padding: 8px 12px;
+}
+
 .sectionTitle {
   font-size: 12px;
   font-weight: 600;

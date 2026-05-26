@@ -12,8 +12,15 @@ impl DedupTracker {
         Self { seen: HashSet::new() }
     }
 
+    /// Maximum number of existing hashes loaded from the DB at job start.
+    /// At 32 bytes/hash this caps memory usage at ~64 MB — enough to catch
+    /// duplicates in the most recent batches without OOM on very large tables.
+    const LOAD_LIMIT: usize = 2_000_000;
+
     /// Load existing content hashes from the target table into the in-memory set.
     /// This enables cross-job duplicate detection.
+    /// For tables with more than LOAD_LIMIT rows only the most-recent hashes are
+    /// loaded (ordered by descending _id) so memory stays bounded.
     pub async fn load_existing(&mut self, pool: &MySqlPool, table: &str) -> Result<()> {
         // Check if _content_hash column exists first
         let col_exists: Option<(i64,)> = sqlx::query_as(
@@ -28,16 +35,21 @@ impl DedupTracker {
         }
 
         let rows: Vec<(String,)> = sqlx::query_as(
-            &format!("SELECT _content_hash FROM `{}` WHERE _content_hash IS NOT NULL", table)
+            &format!(
+                "SELECT _content_hash FROM `{}` WHERE _content_hash IS NOT NULL ORDER BY _id DESC LIMIT {}",
+                table, Self::LOAD_LIMIT
+            )
         )
         .fetch_all(pool)
         .await?;
 
+        let loaded = rows.len();
         for (hex,) in rows {
             if let Ok(bytes) = hex_to_hash(&hex) {
                 self.seen.insert(bytes);
             }
         }
+        eprintln!("[dedup] loaded {} existing hashes from `{}`", loaded, table);
         Ok(())
     }
 

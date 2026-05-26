@@ -113,8 +113,15 @@ pub async fn drop_table(
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
-/// Guard: only allow operations on tables ending with the configured suffix
+/// Guard: only allow operations on tables ending with the configured suffix.
+/// Also rejects names containing backticks to prevent SQL identifier injection.
 fn validate_managed_table(state: &crate::AppState, name: &str) -> Result<(), AppError> {
+    if name.contains('`') {
+        return Err(AppError::Bad(format!(
+            "テーブル名に使用できない文字が含まれています: '{}'",
+            name
+        )));
+    }
     if !name.ends_with(&state.config.table_suffix) {
         return Err(AppError::Bad(format!(
             "テーブル '{}' は本ツール管理外のテーブルです",

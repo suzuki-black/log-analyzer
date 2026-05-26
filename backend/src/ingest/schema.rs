@@ -26,18 +26,25 @@ impl ColType {
     }
 }
 
-/// Infer the ColType for a JSON value
-pub fn infer_type(v: &Value) -> ColType {
+/// Infer the ColType for a JSON value.
+/// Returns None for Value::Null — callers should defer column creation until
+/// the first non-null value is observed (prevents null-first columns being
+/// created as TEXT and later clashing with the real BIGINT/DOUBLE/etc type).
+pub fn infer_type(v: &Value) -> Option<ColType> {
     match v {
-        Value::Null => ColType::Text,
-        Value::Bool(_) => ColType::TinyInt,
+        Value::Null => None,
+        Value::Bool(_) => Some(ColType::TinyInt),
         Value::Number(n) => {
-            if n.is_f64() { ColType::Double } else { ColType::BigInt }
+            // serde_json represents JSON numbers that have a fractional component
+            // OR that don't fit in i64 as f64.  We call is_f64() first so that
+            // values like 1.0 (representable as i64 but flagged as f64 by serde)
+            // are correctly inferred as Double.
+            if n.is_f64() { Some(ColType::Double) } else { Some(ColType::BigInt) }
         }
         Value::String(s) => {
-            if looks_like_datetime(s) { ColType::DateTime } else { ColType::Text }
+            if looks_like_datetime(s) { Some(ColType::DateTime) } else { Some(ColType::Text) }
         }
-        _ => ColType::Text,
+        _ => Some(ColType::Text),
     }
 }
 
@@ -156,7 +163,11 @@ impl SchemaTracker {
     }
 
     /// Ensure a column exists; if type conflicts, ensure type_error companion col too.
-    /// Returns (col_name, type_error_col_name_if_conflict)
+    /// Returns (col_name, type_error_col_name_if_conflict).
+    ///
+    /// When `val` is Null and the column is not yet known, returns the sanitised name
+    /// without creating any column — creation is deferred until the first non-null value
+    /// so the column gets the correct type instead of defaulting to TEXT.
     pub async fn ensure_col(
         &mut self,
         pool: &MySqlPool,
@@ -165,11 +176,31 @@ impl SchemaTracker {
         val: &Value,
     ) -> Result<(String, Option<String>)> {
         let col = sanitize_col(key);
-        let inferred = infer_type(val);
+
+        // Null values: defer new-column creation; existing columns are fine (store NULL).
+        if matches!(val, Value::Null) {
+            return Ok((col, None));
+        }
+
+        let inferred = match infer_type(val) {
+            Some(t) => t,
+            None => return Ok((col, None)), // shouldn't happen (non-null path)
+        };
 
         if let Some(existing) = self.known.get(&col) {
-            if *existing != inferred && !matches!(val, Value::Null) {
-                // type mismatch: ensure _te_ companion col
+            // ── Numeric compatibility ────────────────────────────────────────────────
+            // BIGINT column receiving a float → widen the column to DOUBLE in-place.
+            if *existing == ColType::BigInt && inferred == ColType::Double {
+                self.widen_to_double(pool, table, &col).await?;
+                self.known.insert(col.clone(), ColType::Double);
+                return Ok((col, None));
+            }
+            // DOUBLE column receiving an integer → already compatible, no type error.
+            if *existing == ColType::Double && inferred == ColType::BigInt {
+                return Ok((col, None));
+            }
+            // ── General type mismatch → _te_ companion column ───────────────────────
+            if *existing != inferred {
                 let te_col = format!("_te_{}", col);
                 if !self.type_error_cols.contains_key(&col) {
                     self.add_column(pool, table, &te_col, "TEXT").await?;
@@ -180,10 +211,23 @@ impl SchemaTracker {
             return Ok((col, None));
         }
 
-        // new column
+        // New column — create it with the inferred type.
         self.add_column(pool, table, &col, inferred.sql()).await?;
         self.known.insert(col.clone(), inferred);
         Ok((col, None))
+    }
+
+    /// Widen a BIGINT column to DOUBLE to accommodate float values.
+    /// All existing integer values are preserved (representable as IEEE-754 doubles
+    /// for values up to 2^53; acceptable precision trade-off for log analysis).
+    pub async fn widen_to_double(&self, pool: &MySqlPool, table: &str, col: &str) -> Result<()> {
+        sqlx::query(&format!(
+            "ALTER TABLE `{table}` MODIFY COLUMN `{col}` DOUBLE DEFAULT NULL"
+        ))
+        .execute(pool)
+        .await?;
+        eprintln!("[schema] widened `{table}`.`{col}` BIGINT → DOUBLE");
+        Ok(())
     }
 
     /// Widen a text-family column to the next larger type (TEXT → MEDIUMTEXT → LONGTEXT).
