@@ -88,7 +88,7 @@ Import `api-access.log` into a table and run `SELECT status, COUNT(*) FROM acces
 Correlate `auth.log` and `errors.log` in separate tables, then JOIN on `user_id` to trace failed login chains.
 
 **ETL pipeline anomaly detection**
-The 100k-line `etl-job.log` in `samples/batch/` loads in seconds. Filter for `"level": "error"` rows to surface pipeline failures.
+Import `etl-job.log` from `samples/batch/` and filter for `"level": "error"` rows to surface pipeline failures.
 
 **Scheduler log analysis**
 Track job durations over time by querying the `_line_no` and `duration_ms` columns that Log Analyzer infers automatically.
@@ -113,7 +113,7 @@ samples/
 │   └── worker.log        # Background jobs  (600 lines)
 │
 └── batch/
-    ├── etl-job.log       # ETL pipeline     (100,000 lines, ~22 MB)
+    ├── etl-job.log       # ETL pipeline     (50 lines)
     ├── scheduler.log     # Cron jobs        (500 lines)
     └── scheduler.log.gz  # Same, gzip, 250 lines  →  gz-only demo
 ```
