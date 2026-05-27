@@ -92,7 +92,10 @@ export default function HomePage() {
   const [files, setFiles] = useState<File[]>([])
   const [uploads, setUploads] = useState<UploadResponse[]>([])
   const [tableName, setTableName] = useState('')
-  const [dupMode, setDupMode] = useState<DupMode>('warn')
+  // デフォルトは flag_column: 全レコードを挿入しつつ重複を _is_dup=1 でマーク。
+  // skip モードでは重複レコードが DB に入らないため、異なるPCや別ジョブからの
+  // 同一内容ログが誤って「はじかれる」ことを防ぐ。
+  const [dupMode, setDupMode] = useState<DupMode>('flag_column')
   const [existingTables, setExistingTables] = useState<TableInfo[]>([])
   const [recentJobs, setRecentJobs] = useState<Job[]>([])
   const [uploading, setUploading] = useState(false)

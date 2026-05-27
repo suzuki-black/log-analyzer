@@ -187,20 +187,48 @@ impl SchemaTracker {
             None => return Ok((col, None)), // shouldn't happen (non-null path)
         };
 
-        if let Some(existing) = self.known.get(&col) {
-            // ── Numeric compatibility ────────────────────────────────────────────────
-            // BIGINT column receiving a float → widen the column to DOUBLE in-place.
-            if *existing == ColType::BigInt && inferred == ColType::Double {
-                self.widen_to_double(pool, table, &col).await?;
+        if let Some(existing) = self.known.get(&col).cloned() {
+            // ── TEXT is the universal type: it stores anything ───────────────────────
+            // If the column is already TEXT, no conflict is possible.
+            if existing == ColType::Text {
+                return Ok((col, None));
+            }
+            // Non-text column receiving a string value → widen to TEXT in-place.
+            // This handles mixed-type fields (e.g. `status_code` that alternates
+            // between "OK" strings and 200-integer values) without creating _te_ cols.
+            if inferred == ColType::Text {
+                self.modify_col(pool, table, &col, "TEXT").await?;
+                self.known.insert(col.clone(), ColType::Text);
+                return Ok((col, None));
+            }
+            // ── Numeric promotions (no data loss) ────────────────────────────────────
+            // TinyInt (bool 0/1) receiving a wider integer → promote to BigInt.
+            if existing == ColType::TinyInt && inferred == ColType::BigInt {
+                self.modify_col(pool, table, &col, "BIGINT").await?;
+                self.known.insert(col.clone(), ColType::BigInt);
+                return Ok((col, None));
+            }
+            // TinyInt or BigInt receiving a float → promote to Double.
+            if (existing == ColType::TinyInt || existing == ColType::BigInt)
+                && inferred == ColType::Double
+            {
+                self.modify_col(pool, table, &col, "DOUBLE").await?;
                 self.known.insert(col.clone(), ColType::Double);
                 return Ok((col, None));
             }
-            // DOUBLE column receiving an integer → already compatible, no type error.
-            if *existing == ColType::Double && inferred == ColType::BigInt {
+            // Smaller numeric value into a wider numeric column → compatible, no change.
+            if (existing == ColType::Double || existing == ColType::BigInt)
+                && inferred == ColType::TinyInt
+            {
+                return Ok((col, None));
+            }
+            if existing == ColType::Double && inferred == ColType::BigInt {
                 return Ok((col, None));
             }
             // ── General type mismatch → _te_ companion column ───────────────────────
-            if *existing != inferred {
+            // Remaining mismatches (e.g. DateTime ↔ BigInt) go to _te_ column so the
+            // original typed column is preserved for the majority of rows.
+            if existing != inferred {
                 let te_col = format!("_te_{}", col);
                 if !self.type_error_cols.contains_key(&col) {
                     self.add_column(pool, table, &te_col, "TEXT").await?;
@@ -217,16 +245,16 @@ impl SchemaTracker {
         Ok((col, None))
     }
 
-    /// Widen a BIGINT column to DOUBLE to accommodate float values.
-    /// All existing integer values are preserved (representable as IEEE-754 doubles
-    /// for values up to 2^53; acceptable precision trade-off for log analysis).
-    pub async fn widen_to_double(&self, pool: &MySqlPool, table: &str, col: &str) -> Result<()> {
+    /// Generic in-place column type change (ALTER TABLE MODIFY COLUMN).
+    /// Used for upward-compatible type promotions: TinyInt→BigInt, BigInt→Double,
+    /// any numeric→TEXT, etc.  The existing values are preserved untouched.
+    async fn modify_col(&self, pool: &MySqlPool, table: &str, col: &str, new_type: &str) -> Result<()> {
         sqlx::query(&format!(
-            "ALTER TABLE `{table}` MODIFY COLUMN `{col}` DOUBLE DEFAULT NULL"
+            "ALTER TABLE `{table}` MODIFY COLUMN `{col}` {new_type} DEFAULT NULL"
         ))
         .execute(pool)
         .await?;
-        eprintln!("[schema] widened `{table}`.`{col}` BIGINT → DOUBLE");
+        eprintln!("[schema] `{table}`.`{col}` promoted → {new_type}");
         Ok(())
     }
 
@@ -281,22 +309,24 @@ impl SchemaTracker {
     }
 
     async fn add_column(&self, pool: &MySqlPool, table: &str, col: &str, sql_type: &str) -> Result<()> {
-        // MySQL 8 does NOT support IF NOT EXISTS for ALTER TABLE ADD COLUMN (MariaDB only)
-        let exists: Option<(i64,)> = sqlx::query_as(
-            "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?"
-        )
-        .bind(table)
-        .bind(col)
-        .fetch_optional(pool)
-        .await?;
-
-        if exists.is_none() {
-            sqlx::query(&format!(
-                "ALTER TABLE `{table}` ADD COLUMN `{col}` {sql_type} DEFAULT NULL"
-            ))
-            .execute(pool)
-            .await?;
+        // MySQL 8 does not support "ADD COLUMN IF NOT EXISTS" (that's MariaDB only).
+        // Instead of pre-checking information_schema (extra round-trip), we attempt the
+        // ALTER directly and swallow MySQL error 1060 (ER_DUP_FIELDNAME) if the column
+        // already exists.  This halves the DB round-trips for every new column.
+        match sqlx::query(&format!(
+            "ALTER TABLE `{table}` ADD COLUMN `{col}` {sql_type} DEFAULT NULL"
+        ))
+        .execute(pool)
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(sqlx::Error::Database(dbe))
+                if dbe.code().as_deref() == Some("1060")
+                    || dbe.message().to_lowercase().contains("duplicate column name") =>
+            {
+                Ok(()) // column already exists — harmless, continue
+            }
+            Err(e) => Err(e.into()),
         }
-        Ok(())
     }
 }

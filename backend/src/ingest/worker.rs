@@ -12,7 +12,8 @@ use crate::ingest::{reader, schema::{SchemaTracker, parse_datetime, ColType}, de
 
 /// 1回のINSERT文に含める最大行数。
 /// MySQL のパラメータ上限(65535)はカラム数に応じて flush_batch 内で自動調整する。
-const BATCH_SIZE: usize = 500;
+/// 2000行 × 平均500B ≈ 1MB — MySQLのmax_allowed_packet(64MB)に対して十分な余裕がある。
+const BATCH_SIZE: usize = 2000;
 
 /// ファイルを読むブロッキングスレッドと処理スレッド間のラインバッファサイズ。
 /// これだけの行がメモリに乗る最大量（avg 500B × 10000 ≈ 5MB）。
@@ -358,15 +359,28 @@ fn flush_dup_events(
     }
 }
 
-/// JSON値をMySQLカラム型に合わせて Option<String> に正規化
+/// JSON値をMySQLカラム型に合わせて Option<String> に正規化。
+/// TEXT カラムに昇格した後に数値・真偽値が来ても文字列として格納できるよう
+/// Text カラム向けのフォールスルーを先に評価する。
 fn normalize_value(col_type: Option<&ColType>, val: &Value) -> Option<String> {
     match (col_type, val) {
+        // Null → always SQL NULL regardless of column type
+        (_, Value::Null) => None,
+        // TEXT column accepts anything — convert to its natural string form
+        (Some(ColType::Text), Value::Bool(b)) => Some(if *b { "true" } else { "false" }.to_string()),
+        (Some(ColType::Text), Value::Number(n)) => Some(n.to_string()),
+        (Some(ColType::Text), Value::String(s)) => Some(s.clone()),
+        (Some(ColType::Text), v) => Some(v.to_string()),
+        // Typed numeric columns
         (Some(ColType::TinyInt), Value::Bool(b)) => Some(if *b { "1" } else { "0" }.to_string()),
-        (Some(ColType::BigInt), Value::Number(n)) => n.as_i64().map(|n| n.to_string()),
+        (Some(ColType::TinyInt), Value::Number(n)) => n.as_i64().map(|n| n.to_string()),
+        (Some(ColType::BigInt), Value::Number(n)) => n.as_i64()
+            .map(|n| n.to_string())
+            .or_else(|| n.as_f64().map(|f| (f as i64).to_string())),
         (Some(ColType::Double), Value::Number(n)) => n.as_f64().map(|f| f.to_string()),
         (Some(ColType::DateTime), Value::String(s)) => parse_datetime(s),
+        // Fallback: string value or unknown type
         (_, Value::String(s)) => Some(s.clone()),
-        (_, Value::Null) => None,
         (_, v) => Some(v.to_string()),
     }
 }

@@ -1,11 +1,21 @@
 services:
   mysql:
     image: mysql:8.4
-    # --skip-log-bin: バイナリログを無効化。
-    # 大量INSERT時にbinlogがディスクを食い尽くして
-    # "binlog_error_action=ABORT_SERVER" でMySQLが落ちるのを防ぐ。
-    # レプリケーション不要なdev/prod環境では常に無効でよい。
-    command: --skip-log-bin
+    # ── ディスク使用量・書き込みオーバーヘッド削減オプション ──────────────────────
+    # --skip-log-bin              : バイナリログ無効。大量INSERT時にbinlogでディスク枯渇防止。
+    # --innodb-flush-log-at-trx-commit=2 : fsyncを毎秒1回に間引く。クラッシュで最大1秒のデータ損失
+    #                               リスクがあるがdev用途では許容範囲。書き込み量を大幅削減。
+    # --innodb-redo-log-capacity  : redoログ上限を32MBに削減（デフォルト100MB）。
+    # --innodb-buffer-pool-dump-at-shutdown=0 : シャットダウン時にバッファプールをダンプしない。
+    # --performance-schema=0      : パフォーマンススキーマ無効。メモリ・ディスク使用量を削減。
+    # --skip-name-resolve         : ホスト名逆引きDNSをスキップ。接続速度改善。
+    command: >-
+      --skip-log-bin
+      --innodb-flush-log-at-trx-commit=2
+      --innodb-redo-log-capacity=33554432
+      --innodb-buffer-pool-dump-at-shutdown=0
+      --performance-schema=0
+      --skip-name-resolve
     environment:
       MYSQL_ROOT_PASSWORD: rootpass
       MYSQL_DATABASE: logdb
